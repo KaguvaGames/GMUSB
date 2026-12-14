@@ -1,0 +1,484 @@
+[gml_api]
+module GMUSB;
+
+// GMUSB: raw USB device access for GameMaker: talk to any USB device through its endpoints (custom boards, lab and
+// music gear, vendor commands, flashing tools, controllers without an OS driver...).
+//
+// Windows, macOS, Linux: libusb 1.0.30 (LGPL, shipped as its own shared library beside GMUSB's). Windows needs the
+// WinUSB driver on the device (devices with Microsoft OS descriptors get it by themselves; others: Zadig). Linux
+// needs a udev rule for non-root access. Android: the USB host API (the player allows each device once,
+// usb_request_access). HTML5: WebUSB (Chrome, Edge, Opera on desktop and Chrome on Android; the player picks the
+// device in the browser's chooser, usb_request_access). iOS: not supported (every call returns its "nothing" value,
+// usb_is_supported() is false).
+//
+// Flow: usb_enumerate() -> (usb_request_access() on Android / HTML5) -> usb_open() / usb_open_path() ->
+// usb_claim_interface() -> usb_control_transfer() / usb_bulk_transfer() / usb_interrupt_transfer() (synchronous,
+// with a timeout) or their *_async versions (the bytes go into your buffer, the callback says when) ->
+// usb_release_interface() -> usb_close().
+//
+// Not for HID devices (gamepads, keyboards, mice): use GMHID. Not for serial adapters (FTDI, CP210x, CDC-ACM): use
+// GMAsio (desktop, Web Serial) or UsbSerialForAndroid.
+//
+// Handles are integers > 0. Functions that create one return it or a negative UsbError; functions that change
+// something return a UsbError (Ok = 0) or a byte count. usb_last_error() explains the last failure.
+// Callbacks run on the game thread at the start of a later frame.
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------------------------------------------------
+
+[global, bind = typed_gml]
+enum UsbError : int32
+{
+    Ok = 0,
+    InvalidHandle = -1,      // not an open handle (never opened, or closed), or an unknown transfer id
+    InvalidArgument = -2,    // a bad value: offset / length outside the buffer, bad endpoint, bad interface...
+    NotFound = -3,           // no such device / interface / endpoint / configuration
+    AccessDenied = -4,       // no permission: Android / HTML5 need usb_request_access, Linux needs a udev rule,
+                             // macOS / Windows: another program or driver holds the interface
+    OpenFailed = -5,         // the device is there but could not be opened
+    IoFailed = -6,           // the transfer failed on the bus
+    Disconnected = -7,       // the device was unplugged (the handle stays valid until usb_close)
+    Unsupported = -8,        // this platform or driver cannot do it (e.g. synchronous transfers on HTML5)
+    Busy = -9,               // the interface is claimed by someone else, or a request is already waiting
+    Timeout = -10,           // the transfer did not finish in time (bytes moved before that are counted)
+    Stall = -11,             // the endpoint stalled (control: request not supported); usb_clear_halt clears it
+    Overflow = -12,          // the device sent more than the buffer space you gave
+    Cancelled = -13,         // usb_cancel_transfer, usb_close or usb_shutdown stopped the transfer
+    NotReady = -14,          // HTML5: the device is still opening (wait for the Opened event)
+    NoDriver = -15,          // Windows: the device has no WinUSB / libusbK driver (install one with Zadig)
+    NoActivity = -100        // Android: the game's activity is not there (yet)
+}
+
+[global, bind = typed_gml]
+enum UsbEventType : int32
+{
+    Opened = 0,              // the handle is ready (right after usb_open on desktop / Android; HTML5 opens later)
+    Closed = 1,              // the device went away (unplugged / reset away). The handle stays valid until usb_close
+    Error = 2,               // something failed after the call returned (error, message): HTML5 open / claim / ...
+    DeviceAdded = 3,         // usb_watch: a device appeared (device = its UsbDeviceInfo)
+    DeviceRemoved = 4        // usb_watch: a device went away (device = its last UsbDeviceInfo)
+}
+
+// An endpoint's transfer type (bmAttributes & 3)
+[global, bind = typed_gml]
+enum UsbTransferType : int32
+{
+    Control = 0,
+    Isochronous = 1,
+    Bulk = 2,
+    Interrupt = 3
+}
+
+[global, bind = typed_gml]
+enum UsbSpeed : int32
+{
+    Unknown = 0,
+    Low = 1,                 // 1.5 Mbit/s
+    Full = 2,                // 12 Mbit/s
+    High = 3,                // 480 Mbit/s
+    Super = 4,               // 5 Gbit/s
+    SuperPlus = 5            // 10 Gbit/s and more
+}
+
+// usb_control_transfer's request_type is UsbDirection | UsbRequestKind | UsbRecipient (bmRequestType)
+[global, bind = typed_gml]
+enum UsbDirection : int32
+{
+    Out = 0x00,              // host to device: length bytes from the buffer are sent
+    In = 0x80                // device to host: the device's answer goes into the buffer
+}
+
+[global, bind = typed_gml]
+enum UsbRequestKind : int32
+{
+    Standard = 0x00,
+    Class = 0x20,
+    Vendor = 0x40
+}
+
+[global, bind = typed_gml]
+enum UsbRecipient : int32
+{
+    Device = 0x00,
+    Interface = 0x01,
+    Endpoint = 0x02,
+    Other = 0x03
+}
+
+// Standard requests (bRequest), for usb_control_transfer
+[global, bind = typed_gml]
+enum UsbRequest : int32
+{
+    GetStatus = 0x00,
+    ClearFeature = 0x01,
+    SetFeature = 0x03,
+    SetAddress = 0x05,
+    GetDescriptor = 0x06,
+    SetDescriptor = 0x07,
+    GetConfiguration = 0x08,
+    SetConfiguration = 0x09,
+    GetInterface = 0x0A,
+    SetInterface = 0x0B,
+    SynchFrame = 0x0C
+}
+
+// Descriptor types: GetDescriptor's wValue is (type << 8) | index
+[global, bind = typed_gml]
+enum UsbDescriptorType : int32
+{
+    Device = 0x01,
+    Configuration = 0x02,
+    StringDescriptor = 0x03,
+    Interface = 0x04,
+    Endpoint = 0x05,
+    DeviceQualifier = 0x06,
+    Bos = 0x0F,
+    Hid = 0x21,
+    Report = 0x22
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Structs
+// ---------------------------------------------------------------------------------------------------------------------
+
+[global]
+class `[[UsbEndpointInfo]]` prototype Object
+{
+    // bEndpointAddress: number | 0x80 for IN endpoints (0x81 = IN 1, 0x02 = OUT 2). What the transfer functions take
+    [field] property address : int32 { get; set; }
+    // The endpoint number (address & 0x0F)
+    [field] property number : int32 { get; set; }
+    // true for IN (device to host)
+    [field] property is_in : bool { get; set; }
+    [field, type_hint = `UsbTransferType`]
+    property transfer_type : gmval { get; set; }
+    // wMaxPacketSize (bytes per packet)
+    [field] property max_packet_size : int32 { get; set; }
+    // bInterval (polling interval, in frames or 2^(n-1) microframes)
+    [field] property interval : int32 { get; set; }
+}
+
+// One alternate setting of an interface (an interface with alternate settings is listed once for each)
+[global]
+class `[[UsbInterfaceInfo]]` prototype Object
+{
+    // bInterfaceNumber: what usb_claim_interface takes
+    [field] property number : int32 { get; set; }
+    // bAlternateSetting: what usb_set_interface_alt_setting takes
+    [field] property alternate_setting : int32 { get; set; }
+    // bInterfaceClass / SubClass / Protocol (0x03 HID, 0x08 mass storage, 0x0A CDC data, 0xFF vendor)
+    [field] property class_code : int32 { get; set; }
+    [field] property subclass_code : int32 { get; set; }
+    [field] property protocol_code : int32 { get; set; }
+    // The interface's string ("" when it has none or it could not be read)
+    [field] property name : string { get; set; }
+    [field, type_hint = `UsbEndpointInfo[]`]
+    property endpoints : gmval { get; set; }
+}
+
+[global]
+class `[[UsbConfigurationInfo]]` prototype Object
+{
+    // bConfigurationValue: what usb_set_configuration takes
+    [field] property value : int32 { get; set; }
+    [field] property name : string { get; set; }
+    // bmAttributes (0x40 self-powered, 0x20 remote wakeup)
+    [field] property attributes : int32 { get; set; }
+    // The most current the device draws in this configuration, in mA
+    [field] property max_power_ma : int32 { get; set; }
+    [field, type_hint = `UsbInterfaceInfo[]`]
+    property interfaces : gmval { get; set; }
+}
+
+[global]
+class `[[UsbDeviceInfo]]` prototype Object
+{
+    // What usb_open_path takes. Desktop: "<bus>-<port>.<port>..." (where it is plugged in), Android: the device
+    // path ("/dev/bus/usb/001/004"), HTML5: "webusb:<n>"
+    [field] property path : string { get; set; }
+    [field] property vendor_id : int32 { get; set; }
+    [field] property product_id : int32 { get; set; }
+    // bDeviceClass / SubClass / Protocol (0 = each interface says its own, 0x09 hub, 0xEF miscellaneous, 0xFF vendor)
+    [field] property class_code : int32 { get; set; }
+    [field] property subclass_code : int32 { get; set; }
+    [field] property protocol_code : int32 { get; set; }
+    // bcdUSB (0x0200 = USB 2.0) and bcdDevice (the device's release, 0x0100 = 1.00)
+    [field] property usb_version : int32 { get; set; }
+    [field] property release_number : int32 { get; set; }
+    // Strings: "" when the device has none or they could not be read (desktop reads them only when the list was
+    // asked for with strings and the device could be opened)
+    [field] property manufacturer : string { get; set; }
+    [field] property product : string { get; set; }
+    [field] property serial_number : string { get; set; }
+    // Desktop: the bus number and the device's address on it (the address changes on every replug); -1 elsewhere
+    [field] property bus_number : int32 { get; set; }
+    [field] property address : int32 { get; set; }
+    [field, type_hint = `UsbSpeed`]
+    property bus_speed : gmval { get; set; }
+    // bMaxPacketSize0 (control endpoint packet size)
+    [field] property max_packet_size0 : int32 { get; set; }
+    // The configuration the device is in now (0 = unconfigured or unknown)
+    [field] property active_configuration : int32 { get; set; }
+    [field, type_hint = `UsbConfigurationInfo[]`]
+    property configurations : gmval { get; set; }
+    // false when the game cannot open it now: Android / HTML5 before usb_request_access; desktop when the list was
+    // asked for with strings and opening failed (Windows: no WinUSB driver, Linux: no udev rule)
+    [field] property has_access : bool { get; set; }
+}
+
+// The callback argument of usb_open / usb_open_path / usb_watch
+[global]
+class `[[UsbEvent]]` prototype Object
+{
+    [field, type_hint = `UsbEventType`]
+    property type : gmval { get; set; }
+    // The handle the event is about (0 for usb_watch events)
+    [field] property handle : int32 { get; set; }
+    // Closed / Error: a UsbError (Ok when nothing went wrong)
+    [field] property error : int32 { get; set; }
+    [field] property message : string { get; set; }
+    // Opened / DeviceAdded / DeviceRemoved: the device
+    [field, type_hint = `UsbDeviceInfo?`]
+    property device : gmval { get; set; }
+}
+
+// The callback argument of every *_async transfer: called exactly once per call, also when it could not start
+[global]
+class `[[UsbTransferResult]]` prototype Object
+{
+    // What the *_async call returned (0 when it could not start)
+    [field] property transfer_id : int32 { get; set; }
+    [field] property handle : int32 { get; set; }
+    [field, type_hint = `UsbTransferType`]
+    property transfer_type : gmval { get; set; }
+    // The endpoint address (0 for control transfers)
+    [field] property endpoint : int32 { get; set; }
+    // Ok, Timeout, Stall, Overflow, Cancelled, Disconnected, IoFailed...
+    [field] property error : int32 { get; set; }
+    [field] property message : string { get; set; }
+    // Bytes moved (for IN transfers they are in your buffer at offset); also set on Timeout / Cancelled for what
+    // moved before
+    [field] property length : int32 { get; set; }
+    // The buffer offset and length you passed
+    [field] property offset : int32 { get; set; }
+    [field] property requested : int32 { get; set; }
+}
+
+// usb_request_access's callback argument
+[global]
+class `[[UsbAccessResult]]` prototype Object
+{
+    // true when at least one device can now be opened
+    [field] property success : bool { get; set; }
+    // Ok, or why nothing was granted (AccessDenied: the player said no / closed the chooser)
+    [field] property error : int32 { get; set; }
+    [field] property message : string { get; set; }
+    // The devices the game can open now: the ones just allowed and the ones allowed before
+    [field, type_hint = `UsbDeviceInfo[]`]
+    property devices : gmval { get; set; }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// General
+// ---------------------------------------------------------------------------------------------------------------------
+
+// "GMUSB 1.0.0 (libusb 1.0.30, windows)", "... (Android USB host)", "... (HTML5 WebUSB)"
+[global, bind = typed_gml]
+function usb_get_version() : string;
+
+// What the last call that failed said (the same text an Error event carries)
+[global, bind = typed_gml]
+function usb_last_error() : string;
+
+// false where USB cannot work: iOS, browsers without WebUSB (Firefox, Safari), Android devices without USB host
+// support, a desktop where libusb could not start
+[global, bind = typed_gml]
+function usb_is_supported() : bool;
+
+// Cancels every transfer (their callbacks get Cancelled), closes every handle, stops usb_watch and drops every
+// callback. Called at game end by itself; GMUSB works again afterwards.
+[global, finish_fn, bind = typed_gml]
+function usb_shutdown() : unit;
+
+// How many handles are open (for leak checks)
+[global, bind = typed_gml]
+function usb_get_open_count() : int32;
+
+// How many *_async transfers are still running (all handles)
+[global, bind = typed_gml]
+function usb_get_pending_count() : int32;
+
+// libusb's log level on desktop (0 none, 1 error, 2 warning, 3 info, 4 debug), printed to the console. Other
+// platforms accept and ignore it.
+[global, bind = typed_gml]
+function usb_set_log_level(level : int32) : int32;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Finding devices
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Every USB device the game can see, filtered by vendor_id / product_id (0 = any), with its configurations,
+// interfaces and endpoints. Returns an array of UsbDeviceInfo (empty when there are none).
+// with_strings: desktop opens each device for a moment to read its manufacturer / product / serial / interface
+// strings and sets has_access from that (slower: ~1-20 ms a device); Android reads them for allowed devices; HTML5
+// always has the three device strings.
+// Android: every attached device, also those not allowed yet (has_access false). HTML5: only devices the player has
+// already allowed (WebUSB lets a page see nothing else).
+[global, bind = typed_gml, type_hint = `UsbDeviceInfo[]`]
+function usb_enumerate(vendor_id : int32, product_id : int32, with_strings : bool) : gmval;
+
+// Hot-plug: callback(UsbEvent) gets DeviceAdded / DeviceRemoved (event.device) whenever a device appears or goes.
+// Desktop checks the device list every interval_ms (100-10000; 0 = 500); Android and HTML5 get system events and
+// ignore it. Devices already there when you call it are not reported. Calling it again replaces the callback.
+[global, bind = typed_gml]
+function usb_watch(callback : func, interval_ms : int32) : int32;
+
+// Stops usb_watch
+[global, bind = typed_gml]
+function usb_unwatch() : int32;
+
+// Android: asks the player to allow every attached device that matches (0 = any) and is not allowed yet, one system
+// dialog per device. HTML5: opens the browser's device chooser filtered by the ids and class_code (-1 = any class);
+// it must come from a click / tap / key press (call it in that input's event, not frames later). Desktop: nothing to
+// ask. callback(UsbAccessResult) is always called exactly once. Returns Ok, Busy (a request is already waiting) or an
+// error the callback also gets.
+[global, bind = typed_gml]
+function usb_request_access(vendor_id : int32, product_id : int32, class_code : int32, callback : func) : int32;
+
+// true when usb_open_path(path) is allowed (desktop: always; Android / HTML5: after usb_request_access)
+[global, bind = typed_gml]
+function usb_has_access(path : string) : bool;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Opening and closing
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Opens the first device with these ids (serial_number "" = any). callback(UsbEvent) gets this handle's events:
+// Opened, Closed, Error. Returns the handle or a negative UsbError.
+[global, bind = typed_gml]
+function usb_open(vendor_id : int32, product_id : int32, serial_number : string, callback : func) : int32;
+
+// Opens one device by its UsbDeviceInfo.path. Same callback and return as usb_open.
+[global, bind = typed_gml]
+function usb_open_path(path : string, callback : func) : int32;
+
+// Cancels the handle's transfers (their callbacks get Cancelled), releases its interfaces and closes it. Safe after
+// an unplug.
+[global, bind = typed_gml]
+function usb_close(handle : int32) : int32;
+
+// true while the handle is open and its device is still there
+[global, bind = typed_gml]
+function usb_is_open(handle : int32) : bool;
+
+// The open device's UsbDeviceInfo, strings included (undefined for a bad handle)
+[global, bind = typed_gml, type_hint = `UsbDeviceInfo?`]
+function usb_get_device_info(handle : int32) : gmval;
+
+// A string descriptor by index, in UTF-8 ("" when index is 0 or it fails: see usb_last_error). HTML5 knows only
+// the device's manufacturer, product and serial strings synchronously; read others with a control transfer.
+[global, bind = typed_gml]
+function usb_get_string_descriptor(handle : int32, index : int32) : string;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Configurations and interfaces
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The device's current configuration value (0 = unconfigured), or a negative UsbError
+[global, bind = typed_gml]
+function usb_get_configuration(handle : int32) : int32;
+
+// Selects a configuration (UsbConfigurationInfo.value). Release claimed interfaces first. Most devices have one and
+// are already in it. HTML5: queued, a failure comes as an Error event.
+[global, bind = typed_gml]
+function usb_set_configuration(handle : int32, value : int32) : int32;
+
+// Claims an interface before transfers to its endpoints. Linux: detaches the kernel driver first when
+// usb_set_auto_detach_kernel_driver is on (the default). HTML5: queued, a failure comes as an Error event.
+[global, bind = typed_gml]
+function usb_claim_interface(handle : int32, interface_number : int32) : int32;
+
+// Gives the interface back (and re-attaches a Linux kernel driver that GMUSB detached)
+[global, bind = typed_gml]
+function usb_release_interface(handle : int32, interface_number : int32) : int32;
+
+// Selects an alternate setting of a claimed interface
+[global, bind = typed_gml]
+function usb_set_interface_alt_setting(handle : int32, interface_number : int32, alternate_setting : int32) : int32;
+
+// Linux: true when a kernel driver (usbhid, cdc_acm, ...) holds the interface. Elsewhere false.
+[global, bind = typed_gml]
+function usb_kernel_driver_active(handle : int32, interface_number : int32) : bool;
+
+// Linux: detach / re-attach the kernel driver of an interface. Elsewhere Unsupported.
+[global, bind = typed_gml]
+function usb_detach_kernel_driver(handle : int32, interface_number : int32) : int32;
+
+[global, bind = typed_gml]
+function usb_attach_kernel_driver(handle : int32, interface_number : int32) : int32;
+
+// Linux: detach kernel drivers on usb_claim_interface and re-attach them on release (on by default for every new
+// handle). Elsewhere accepted and ignored.
+[global, bind = typed_gml]
+function usb_set_auto_detach_kernel_driver(handle : int32, enable : bool) : int32;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Synchronous transfers (the game waits up to timeout_ms; 0 = no limit). Not on HTML5 (Unsupported): use *_async.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// A control transfer on endpoint 0. request_type = UsbDirection | UsbRequestKind | UsbRecipient, then bRequest,
+// wValue, wIndex. IN: the answer (at most length bytes) goes into buffer at offset. OUT: length bytes from buffer at
+// offset are sent (length 0 = no data stage). Returns the bytes moved or a negative UsbError.
+[global, bind = typed_gml]
+function usb_control_transfer(handle : int32, request_type : int32, request : int32, value : int32, index : int32, [type_hint = buffer] buffer, offset : int32, length : int32, timeout_ms : int32) : int32;
+
+// A bulk transfer on endpoint (its address: 0x81 IN 1, 0x02 OUT 2). IN reads at most length bytes into buffer at
+// offset; OUT sends length bytes. Returns the bytes moved, or a negative UsbError (Timeout: see
+// usb_get_last_transferred for what moved before).
+[global, bind = typed_gml]
+function usb_bulk_transfer(handle : int32, endpoint : int32, [type_hint = buffer] buffer, offset : int32, length : int32, timeout_ms : int32) : int32;
+
+// The same for an interrupt endpoint
+[global, bind = typed_gml]
+function usb_interrupt_transfer(handle : int32, endpoint : int32, [type_hint = buffer] buffer, offset : int32, length : int32, timeout_ms : int32) : int32;
+
+// Bytes the handle's last synchronous transfer moved, also when it failed (e.g. timed out half way)
+[global, bind = typed_gml]
+function usb_get_last_transferred(handle : int32) : int32;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Asynchronous transfers: the call returns at once with a transfer id (> 0) or a negative UsbError; the bytes go
+// into / come from your buffer while the game runs, and callback(UsbTransferResult) is called exactly once (also
+// when the call failed: then transfer_id is 0). Keep the buffer alive and do not resize it until the callback.
+// timeout_ms 0 = no limit (an IN transfer then waits until the device sends; usb_cancel_transfer stops it).
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Like usb_control_transfer. The data stage is buffer at offset, length bytes (IN: filled; OUT: sent).
+[global, bind = typed_gml]
+function usb_control_transfer_async(handle : int32, request_type : int32, request : int32, value : int32, index : int32, [type_hint = buffer] buffer, offset : int32, length : int32, timeout_ms : int32, callback : func) : int32;
+
+[global, bind = typed_gml]
+function usb_bulk_transfer_async(handle : int32, endpoint : int32, [type_hint = buffer] buffer, offset : int32, length : int32, timeout_ms : int32, callback : func) : int32;
+
+[global, bind = typed_gml]
+function usb_interrupt_transfer_async(handle : int32, endpoint : int32, [type_hint = buffer] buffer, offset : int32, length : int32, timeout_ms : int32, callback : func) : int32;
+
+// Stops a running transfer: its callback gets Cancelled (with the bytes that moved before). Returns Ok, or
+// InvalidHandle when the id is unknown or already finished. HTML5 cannot stop one transfer: it returns Unsupported
+// (usb_close stops them all).
+[global, bind = typed_gml]
+function usb_cancel_transfer(transfer_id : int32) : int32;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Endpoint and device control
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Clears a stalled endpoint (after a Stall error). HTML5: queued.
+[global, bind = typed_gml]
+function usb_clear_halt(handle : int32, endpoint : int32) : int32;
+
+// Resets the device (a port reset). The device may come back as a new device: then the handle gets Closed and you
+// open it again. Android: Unsupported. HTML5: queued.
+[global, bind = typed_gml]
+function usb_reset_device(handle : int32) : int32;

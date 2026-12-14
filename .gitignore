@@ -1,0 +1,6 @@
+# build trees (CMake, Igor)
+**/out/
+**/output/
+source/GMUSB_gml/extensions/GMUSB/source/build/
+*.user
+.vs/

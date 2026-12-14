@@ -1,0 +1,2 @@
+# For the virtual device of virtual_usb.py only (test; run_virtual.sh puts it in /run/udev/rules.d, which a reboot empties).
+SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", TAG+="uaccess"

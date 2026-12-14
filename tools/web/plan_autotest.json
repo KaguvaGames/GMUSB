@@ -1,0 +1,7 @@
+{
+  "steps": [
+    {"until": "GMUSB: RESULT", "timeout": 90000},
+    {"shot": "tests"},
+    {"eval": "JSON.stringify({usb: !!navigator.usb, secure: window.isSecureContext, mock: !!GMUSB_state.mock, devices: GMUSB_state.devices.length, handles: Object.keys(GMUSB_state.handles).length, pending: Object.keys(GMUSB_state.pending).length, watch: !!GMUSB_state.watch, lastError: GMUSB_state.lastError})"}
+  ]
+}

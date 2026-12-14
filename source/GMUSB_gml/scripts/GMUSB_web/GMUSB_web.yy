@@ -1,0 +1,10 @@
+{
+  "$GMScript":"v1",
+  "%Name":"GMUSB_web",
+  "isCompatibility":false,
+  "isDnD":false,
+  "name":"GMUSB_web",
+  "parent":{"name":"GMUSB","path":"folders/GMUSB.yy",},
+  "resourceType":"GMScript",
+  "resourceVersion":"2.0",
+}
