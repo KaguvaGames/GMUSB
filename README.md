@@ -281,6 +281,11 @@ From `source/GMUSB_gml/extensions/GMUSB/source`:
 | Linux | `cmake --preset linux-clang-x64-release` then `cmake --build --preset linux-clang-x64-release` | `libGMUSB.so`, `libusb-1.0.so` (no libudev needed: netlink) |
 | Android | nothing to build: GameMaker compiles the Java | |
 
+## Support
+
+GMUSB is free, also in games that you sell (see the licence). If it helps your game, you can support Kaguva Games
+on Ko-fi: https://ko-fi.com/kaguva. Tips pay for new extensions and test devices. They are never required.
+
 ## Licence
 
 GMUSB: free to use, also in games you sell. Your game's credits must say "Uses GMUSB by Kaguva Games". See [LICENSE](LICENSE).
