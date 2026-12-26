@@ -9,6 +9,19 @@ descriptors.
 Built on [libusb](https://libusb.info) 1.0.30 on desktop, the USB host API on Android and WebUSB in the browser. The
 function names follow libusb's (`usb_control_transfer`, `usb_claim_interface`, `usb_clear_halt`...).
 
+## When to use it
+
+**A good choice for:**
+
+- Your own USB board, lab equipment or light controllers that need raw USB messages from the game.
+- Reading what any USB device says about itself, and noticing when one is plugged in or pulled out.
+
+**Better with something else:**
+
+- Controllers, wheels and other HID devices: GMHID opens them without installing a driver.
+- Arduino boards and serial adapters: use GMAsio on computers and UsbSerialForAndroid on Android.
+- Players with a device you didn't make: on Windows it may need another driver installed first, and iPhones have no raw USB.
+
 ## Which extension for which device
 
 | The device is... | Use | Why |
