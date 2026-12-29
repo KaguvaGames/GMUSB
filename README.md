@@ -296,12 +296,12 @@ From `source/GMUSB_gml/extensions/GMUSB/source`:
 
 ## Support
 
-GMUSB is free, also in games that you sell (see the licence). If it helps your game, you can support Kaguva Games
+GMUSB is free, also in games that you sell (see the licence). If it helps your game, you can support Kaguva
 on Ko-fi: https://ko-fi.com/kaguva. Tips pay for new extensions and test devices. They are never required.
 
 ## Licence
 
-GMUSB: free to use, also in games you sell. Your game's credits must say "Uses GMUSB by Kaguva Games". See [LICENSE](LICENSE).
+GMUSB: free to use, also in games you sell. Your game's credits must say "Uses GMUSB by Kaguva". See [LICENSE](LICENSE).
 
 libusb is under the **GNU LGPL 2.1** (see `THIRD_PARTY_NOTICES.md` and `third_party/libusb/COPYING`). GMUSB links it
 dynamically: it ships as a separate `libusb-1.0.dll` / `libusb-1.0.dylib` / `libusb-1.0.so` that a player can replace
