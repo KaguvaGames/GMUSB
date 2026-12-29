@@ -112,9 +112,10 @@ read_config_descriptor = function()
 
 read_string = function(_index, _what = "")
 {
+    var _page = self;      // inside { } self would be the new struct
     send("GET_DESCRIPTOR string " + string(_index) + (_what != "" ? " (" + _what + ")" : ""),
         UsbDirection.In | UsbRequestKind.Standard | UsbRecipient.Device, UsbRequest.GetDescriptor,
-        (UsbDescriptorType.StringDescriptor << 8) | _index, langid, 255, method({ page: self }, function(_b, _n)
+        (UsbDescriptorType.StringDescriptor << 8) | _index, langid, 255, method({ page: _page }, function(_b, _n)
     {
         var _s = usb_demo_parse_string_descriptor(_b, 0, _n);
         page.say("    = \"" + string(_s ?? "(not a string descriptor)") + "\"");
